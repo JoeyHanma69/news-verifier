@@ -12,6 +12,11 @@ import re
 from datetime import datetime, timedelta
 import hashlib
 import json
+import os
+import glob
+import joblib
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
 from transformers import pipeline
 import torch
 import cv2
@@ -41,8 +46,11 @@ class MLModels:
     def __init__(self):
         self.sentiment_analyzer = None
         self.bias_detector = None
+        self.fake_news_classifier = None
+        self.vectorizer = None
         self.load_models()
-    
+        self.load_trained_classifier()
+
     def load_models(self):
         try:
             # Load sentiment analysis model
@@ -50,15 +58,41 @@ class MLModels:
                 "sentiment-analysis",
                 model="cardiffnlp/twitter-roberta-base-sentiment-latest"
             )
-            
+
             # Load bias detection model
             self.bias_detector = pipeline(
                 "text-classification",
                 model="unitary/toxic-bert"
             )
-            
+
         except Exception as e:
             print(f"Error loading models: {e}")
+
+    def load_trained_classifier(self):
+        """Load the fake-news classifier + vectorizer produced by
+        scripts/train_modes.sh (models/best_model_*.joblib) or by the
+        /train/update-model endpoint (models/fake_news_classifier.joblib),
+        if either has been trained yet."""
+        model_dir = "models"
+
+        classifier_candidates = sorted(glob.glob(os.path.join(model_dir, "best_model_*.joblib")))
+        classifier_path = classifier_candidates[0] if classifier_candidates else os.path.join(model_dir, "fake_news_classifier.joblib")
+
+        vectorizer_candidates = [
+            os.path.join(model_dir, "tfidf_vectorizer.joblib"),
+            os.path.join(model_dir, "vectorizer.joblib"),
+        ]
+        vectorizer_path = next((p for p in vectorizer_candidates if os.path.exists(p)), None)
+
+        if os.path.exists(classifier_path) and vectorizer_path:
+            try:
+                self.fake_news_classifier = joblib.load(classifier_path)
+                self.vectorizer = joblib.load(vectorizer_path)
+                print(f"Loaded trained classifier: {classifier_path} with vectorizer: {vectorizer_path}")
+            except Exception as e:
+                print(f"Failed to load trained classifier: {e}")
+        else:
+            print("No trained classifier found yet; falling back to heuristic fake-news scoring.")
 
 ml_models = MLModels()
 
@@ -730,9 +764,10 @@ async def update_ml_model(request: MLTrainingRequest):
         os.makedirs("models", exist_ok=True)
         joblib.dump(classifier, "models/fake_news_classifier.joblib")
         joblib.dump(vectorizer, "models/vectorizer.joblib")
-        
-        # Update global model
+
+        # Update global model so subsequent requests use the new classifier
         ml_models.fake_news_classifier = classifier
+        ml_models.vectorizer = vectorizer
         
         return {
             "status": "success",
@@ -909,22 +944,19 @@ def extract_emotional_indicators(text: str) -> List[str]:
     return indicators
 
 def calculate_fake_probability(text: str) -> float:
-    """Calculate probability of fake news using ML model"""
-    try:
-        if ml_models.fake_news_classifier is None:
-            # Fallback to simple heuristics
-            suspicious_phrases = ['breaking:', 'you won\'t believe', 'shocking', 'exclusive']
-            score = sum(1 for phrase in suspicious_phrases if phrase in text.lower())
-            return min(score * 0.25, 1.0)
-        
-        # Use trained model (placeholder implementation)
-        vectorizer = TfidfVectorizer(max_features=10000, stop_words='english')
-        features = vectorizer.fit_transform([text])
-        probability = ml_models.fake_news_classifier.predict_proba(features)[0][1]
-        return float(probability)
-        
-    except Exception:
-        return 0.5  # Default uncertainty
+    """Calculate probability of fake news using the trained ML model if
+    available, falling back to a simple keyword heuristic otherwise."""
+    if ml_models.fake_news_classifier is not None and ml_models.vectorizer is not None:
+        try:
+            features = ml_models.vectorizer.transform([text])
+            probability = ml_models.fake_news_classifier.predict_proba(features)[0][1]
+            return float(probability)
+        except Exception as e:
+            print(f"Trained classifier prediction failed, falling back to heuristic: {e}")
+
+    suspicious_phrases = ['breaking:', 'you won\'t believe', 'shocking', 'exclusive']
+    score = sum(1 for phrase in suspicious_phrases if phrase in text.lower())
+    return min(score * 0.25, 1.0)
 
 def extract_linguistic_features(text: str) -> dict:
     """Extract linguistic features from text"""
